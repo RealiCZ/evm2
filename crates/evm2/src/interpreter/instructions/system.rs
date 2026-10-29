@@ -10,7 +10,7 @@ use crate::{
         derive_create_destination, op,
     },
     utils::WordExt,
-    version::{GasId, GasParams},
+    version::{GasId, GasParams, StateGasSite},
 };
 use alloy_primitives::{Address, B256, Bytes};
 use core::{cmp::min, ops::Range};
@@ -143,6 +143,87 @@ fn load_acc_and_calc_gas<T: EvmTypesHost, H: Host<T> + ?Sized>(
     Ok((gas_limit, new_account_state_gas, code, code_address))
 }
 
+/// [`load_acc_and_calc_gas`] for a call opcode, in its frame, where the type family's hooks
+/// apply: a new account's EIP-8037 state gas is the family's price at the target's account
+/// ([`EvmTypesHost::state_gas_price`]).
+///
+/// [`Host::execute_call`] charges from outside a frame through [`load_acc_and_calc_gas`], which
+/// consults none of these hooks.
+fn load_acc_and_calc_gas_in_frame<T: EvmTypesHost>(
+    gas: &mut Gas,
+    state: &mut InterpreterState<'_, '_, T>,
+    to: Address,
+    transfers_value: bool,
+    create_empty_account: bool,
+    stack_gas_limit: u64,
+) -> Result<(u64, u64, Bytecode, Address)> {
+    if transfers_value {
+        gas.spend(state.gas_params().get(GasId::TransferValueCost))?;
+    }
+
+    let additional_cold_cost = state.gas_params().cold_account_additional_cost();
+    let remaining_gas = gas.remaining();
+    let skip_cold_load = remaining_gas < additional_cold_cost;
+    let account =
+        state.host().load_account(&to, true, skip_cold_load).map_err(|error| state.fail(error))?;
+
+    let mut cost = 0;
+    if account.is_cold {
+        cost += additional_cold_cost;
+    }
+    let mut code = account.code;
+    let mut code_address = to;
+    if state.feature(EvmFeatures::EIP7702)
+        && let Some(delegated_address) = code.eip7702_address()
+    {
+        cost += state.gas_params().get(GasId::WarmStorageReadCost);
+        if cost > remaining_gas {
+            return Err(InstrStop::OutOfGas);
+        }
+        let skip_cold_load = remaining_gas < cost.saturating_add(additional_cold_cost);
+        let delegated_account = state
+            .host()
+            .load_account(&delegated_address, true, skip_cold_load)
+            .map_err(|error| state.fail(error))?;
+        if delegated_account.is_cold {
+            cost += additional_cold_cost;
+        }
+        code = delegated_account.code;
+        code_address = delegated_address;
+    }
+    let mut new_account_state_gas = 0;
+    if create_empty_account
+        && should_charge_new_account_gas(
+            state.feature(EvmFeatures::EIP161),
+            transfers_value,
+            account.is_empty_for_new_account_gas,
+        )
+    {
+        cost += state.gas_params().get(GasId::NewAccountCost);
+        // EIP-8037: value transfer to a new account also charges state gas from
+        // the reservoir. Charged before the 63/64 child gas split below.
+        if state.feature(EvmFeatures::EIP8037) && transfers_value {
+            new_account_state_gas =
+                state_price(state, GasId::NewAccountState, StateGasSite::Account(to))?;
+        }
+    }
+    gas.spend(cost)?;
+    gas.spend_state(new_account_state_gas)?;
+
+    let mut gas_limit = if state.feature(EvmFeatures::EIP150) {
+        min(state.gas_params().call_stipend_reduction(gas.remaining()), stack_gas_limit)
+    } else {
+        stack_gas_limit
+    };
+    gas.spend(gas_limit)?;
+
+    if transfers_value {
+        gas_limit = gas_limit.saturating_add(state.gas_params().get(GasId::CallStipend));
+    }
+
+    Ok((gas_limit, new_account_state_gas, code, code_address))
+}
+
 /// Merges a returned child into its caller's gas, as the call opcodes do after
 /// [`load_acc_and_calc_gas`].
 #[inline]
@@ -197,22 +278,15 @@ fn prepare_call<T: EvmTypesHost>(
         return_offset,
         return_len,
     )?;
-    // SAFETY: The host does not change the execution config while the interpreter runs, so the gas
-    // parameters stay valid across the account loads.
-    let gas_params = unsafe { state.gas_params_detached() };
-    let features = state.version().features;
     let (gas_limit, new_account_state_gas, loaded_code, resolved_code_address) =
-        load_acc_and_calc_gas(
-            gas.tracker_mut(),
-            state.host(),
-            gas_params,
-            features,
+        load_acc_and_calc_gas_in_frame(
+            gas,
+            state,
             to,
             has_transfer,
             kind == MessageKind::Call,
             local_gas_limit,
-        )
-        .map_err(|error| state.fail(error))?;
+        )?;
     let input = state.0.call_input(input_range.start, input_range.len());
 
     let current = state.message();
@@ -470,7 +544,7 @@ pub fn create_with<T: EvmTypesHost>(
     // pre-existing leaf pays nothing, so its child is not shortchanged by an unneeded spill. The
     // charge is refunded via `refill_reservoir` if the create fails to deploy (see the
     // create-failure path after `execute_message`).
-    let mut charged_create_state_gas = false;
+    let mut charged_create_state_gas = 0;
     if state.feature(EvmFeatures::EIP8037) {
         // `caller_info` is always `Some` when EIP-8037 is enabled.
         if let Some(caller_info) = caller_info.as_ref()
@@ -496,8 +570,9 @@ pub fn create_with<T: EvmTypesHost>(
             .map_err(|error| state.fail(error))?
             .is_empty_for_new_account_gas
         {
-            gas.spend_state(state.gas_params().create_state_gas())?;
-            charged_create_state_gas = true;
+            charged_create_state_gas =
+                state_price(state, GasId::CreateState, StateGasSite::Account(destination))?;
+            gas.spend_state(charged_create_state_gas)?;
         }
     }
     let gas_limit = if state.feature(EvmFeatures::EIP150) {
@@ -539,8 +614,8 @@ pub fn create_with<T: EvmTypesHost>(
     // created, so refund the charge to the reservoir via `refill_reservoir` (matching 0→x→0 storage
     // restoration). A successful deployment keeps the charge; an alive target was never charged.
     let create_failed = result.created_address.is_none() || !result.is_success();
-    if charged_create_state_gas && create_failed {
-        gas.refill_reservoir(state.gas_params().create_state_gas());
+    if charged_create_state_gas != 0 && create_failed {
+        gas.refill_reservoir(charged_create_state_gas);
     }
     after(gas, state, &message, &result)?;
     // EIP-211 exposes CREATE failure data only for REVERT; other failures clear returndata.
@@ -575,13 +650,23 @@ pub fn selfdestruct(cx: _, [target]: [Word]) -> Result {
     // EIP-8037: sending balance to a new account via SELFDESTRUCT charges the
     // new-account state gas from the reservoir.
     if should_charge_topup && cx.state.feature(EvmFeatures::EIP8037) {
-        cx.gas.spend_state(cx.state.gas_params().new_account_state_gas())?;
+        let price = state_price(cx.state, GasId::NewAccountState, StateGasSite::Account(target))?;
+        cx.gas.spend_state(price)?;
     }
     if !res.previously_destroyed {
         cx.gas.record_refund(cx.state.gas_params().get(GasId::SelfdestructRefund) as i64);
     }
     cx.state.inspect_selfdestruct(destination, &target, &res.value);
     Err(InstrStop::SelfDestruct)
+}
+
+#[inline]
+fn state_price<T: EvmTypesHost>(
+    state: &mut InterpreterState<'_, '_, T>,
+    id: GasId,
+    site: StateGasSite,
+) -> Result<u64> {
+    T::state_gas_price(state.host(), id, site).map_err(|error| state.fail(error))
 }
 
 #[cfg(test)]
