@@ -127,7 +127,10 @@ fn load_acc_and_calc_gas<T: EvmTypesHost, H: Host<T> + ?Sized>(
         }
     }
     gas.spend(cost)?;
-    gas.spend_state(new_account_state_gas)?;
+    gas.spend_state_with_share(
+        new_account_state_gas,
+        gas_params.get(GasId::CallNewAccountStateLegacyShare),
+    )?;
 
     let mut gas_limit = if features.contains(EvmFeatures::EIP150) {
         min(gas_params.call_stipend_reduction(gas.remaining()), stack_gas_limit)
@@ -217,7 +220,13 @@ fn load_acc_and_calc_gas_in_frame<T: EvmTypesHost>(
         }
     }
     gas.spend(cost)?;
-    super::spend_state_reserve_first(gas, state, GasId::NewAccountState, new_account_state_gas)?;
+    super::spend_state_with_share_reserve_first(
+        gas,
+        state,
+        GasId::NewAccountState,
+        GasId::CallNewAccountStateLegacyShare,
+        new_account_state_gas,
+    )?;
 
     let mut gas_limit = if state.feature(EvmFeatures::EIP150) {
         let budget = super::gas_budget(gas, state, super::BudgetUse::Forward);
@@ -597,10 +606,11 @@ pub fn create_with<T: EvmTypesHost>(
         {
             charged_create_state_gas =
                 state_price(state, GasId::CreateState, StateGasSite::Account(destination))?;
-            super::spend_state_reserve_first(
+            super::spend_state_with_share_reserve_first(
                 gas,
                 state,
                 GasId::CreateState,
+                GasId::CreateStateLegacyShare,
                 charged_create_state_gas,
             )?;
         }
@@ -686,7 +696,13 @@ pub fn selfdestruct(cx: _, [target]: [Word]) -> Result {
     // new-account state gas from the reservoir.
     if should_charge_topup && cx.state.feature(EvmFeatures::EIP8037) {
         let price = state_price(cx.state, GasId::NewAccountState, StateGasSite::Account(target))?;
-        super::spend_state_reserve_first(cx.gas, cx.state, GasId::NewAccountState, price)?;
+        super::spend_state_with_share_reserve_first(
+            cx.gas,
+            cx.state,
+            GasId::NewAccountState,
+            GasId::SelfdestructNewAccountStateLegacyShare,
+            price,
+        )?;
     }
     if !res.previously_destroyed {
         cx.gas.record_refund(cx.state.gas_params().get(GasId::SelfdestructRefund) as i64);
@@ -1634,6 +1650,33 @@ mod tests {
         version.features.remove(EvmFeatures::EIP2780);
         version.features.set(EvmFeatures::EIP8037_RESERVOIR_REFILLS, reservoir_refills);
         version
+    }
+
+    #[test]
+    fn host_execute_call_takes_the_versions_legacy_share() {
+        let empty = Address::repeat_byte(0xe0);
+        let mut version = state_gas_version(true);
+        version.gas_params.set(GasId::CallNewAccountStateLegacyShare, 25_000);
+        // The reservoir could pay the account's whole state gas.
+        let run = |opcode, version, value| {
+            if opcode == HOST_CALL {
+                run_call_under::<HostCallConfig>(opcode, version, 500_000, empty, value)
+            } else {
+                run_call_under::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>(
+                    opcode, version, 500_000, empty, value,
+                )
+            }
+        };
+        // A value transfer to a new account, and one the frame cannot fund, which gives the
+        // account's state gas back.
+        for value in [1, 2_000_000] {
+            assert_eq!(run(HOST_CALL, version, value), run(op::CALL, version, value), "{value}");
+        }
+        // Execution gas pays the share, which the reservoir pays without it.
+        let (shared, plain) =
+            (run(HOST_CALL, version, 1), run(HOST_CALL, state_gas_version(true), 1));
+        assert_eq!(shared.gas.remaining() + 25_000, plain.gas.remaining());
+        assert_eq!(shared.gas.reservoir(), plain.gas.reservoir() + 25_000);
     }
 
     #[test]
