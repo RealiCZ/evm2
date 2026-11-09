@@ -235,23 +235,35 @@ fn load_acc_and_calc_gas_in_frame<T: EvmTypesHost>(
 }
 
 /// Merges a returned child into its caller's gas, as the call opcodes do after
-/// [`load_acc_and_calc_gas`].
+/// [`load_acc_and_calc_gas`], by the version's give-back rule: under
+/// [`EvmFeatures::EIP8037_RESERVOIR_REFILLS`] as [`merge_returned_gas`](super::merge_returned_gas)
+/// and [`give_back_state_gas`](super::give_back_state_gas) do.
 #[inline]
 const fn merge_call_gas<E>(
     gas: &mut GasTracker,
+    features: EvmFeatures,
     result: &MessageResultExt<E>,
     new_account_state_gas: u64,
 ) -> Result {
     if result.stop.is_fatal() {
         return Err(result.stop);
     }
-    gas.merge_child_gas(result.gas, result.stop);
+    let reservoir_only = features.contains(EvmFeatures::EIP8037_RESERVOIR_REFILLS);
+    if reservoir_only {
+        gas.merge_child_gas_into_reservoir(result.gas, result.stop);
+    } else {
+        gas.merge_child_gas(result.gas, result.stop);
+    }
     // EIP-8037: a value-bearing CALL that creates the target charges NEW_ACCOUNT state
     // gas upfront on this frame. If the call does not succeed (depth/balance failure,
     // child revert or halt) the target is not created, so refund the upfront charge to
     // the reservoir (execution-specs `credit_state_gas_refund`), mirroring CREATE.
     if new_account_state_gas != 0 && !result.is_success() {
-        gas.refill_reservoir(new_account_state_gas);
+        if reservoir_only {
+            gas.refill_reservoir_only(new_account_state_gas);
+        } else {
+            gas.refill_reservoir(new_account_state_gas);
+        }
     }
     Ok(())
 }
@@ -409,7 +421,8 @@ pub fn call_with<T: EvmTypesHost>(
 
     let mut result =
         state.host().execute_message(&mut message).map_err(|error| state.fail(error))?;
-    merge_call_gas(gas.tracker_mut(), &result, new_account_state_gas)?;
+    let features = state.version().features;
+    merge_call_gas(gas.tracker_mut(), features, &result, new_account_state_gas)?;
     after(gas, state, &message, &result)?;
     let copy_len = min(return_memory_range.len(), result.output.len());
     unsafe {
@@ -461,7 +474,7 @@ pub(crate) fn execute_call<T: EvmTypesHost, H: Host<T> + ?Sized>(
     message.code_address = code_address;
 
     let result = host.execute_message(message)?;
-    merge_call_gas(gas, &result, new_account_state_gas)?;
+    merge_call_gas(gas, version.features, &result, new_account_state_gas)?;
     Ok(result)
 }
 
@@ -624,7 +637,7 @@ pub fn create_with<T: EvmTypesHost>(
     if result.stop.is_fatal() {
         return Err(result.stop);
     }
-    gas.merge_child_gas(result.gas, result.stop);
+    super::merge_returned_gas(gas, state, result.gas, result.stop);
 
     // EIP-8037: when the opcode charged the conditional `create_state_gas`
     // and the create then fails to deploy (revert, halt, or an early-fail leaving
@@ -633,7 +646,7 @@ pub fn create_with<T: EvmTypesHost>(
     // restoration). A successful deployment keeps the charge; an alive target was never charged.
     let create_failed = result.created_address.is_none() || !result.is_success();
     if charged_create_state_gas != 0 && create_failed {
-        gas.refill_reservoir(charged_create_state_gas);
+        super::give_back_state_gas(gas, state, charged_create_state_gas);
     }
     after(gas, state, &message, &result)?;
     // EIP-211 exposes CREATE failure data only for REVERT; other failures clear returndata.
@@ -1576,5 +1589,81 @@ mod tests {
             );
             assert_eq!(result, expected, "{target} {value} {call_gas} {gas_limit}");
         }
+    }
+
+    /// Runs a frame with `reservoir` under `version` that calls `target` with `value` and 10,000
+    /// gas through `opcode`; the frame's account holds 1,000,000.
+    fn run_call_under<C: EvmConfig<BaseEvmTypes>>(
+        opcode: u8,
+        version: crate::Version,
+        reservoir: u64,
+        target: Address,
+        value: u64,
+    ) -> MessageResult<BaseEvmTypes> {
+        let mut database = InMemoryDB::default();
+        database.insert_account_info(
+            &Address::ZERO,
+            AccountInfo { balance: Word::from(1_000_000), ..Default::default() },
+        );
+        let mut code = Vec::new();
+        push_all(&mut code, [Word::ZERO; 4]);
+        push_all(&mut code, [Word::from(value), address_to_word(&target), Word::from(10_000)]);
+        code.push(opcode);
+        return_top_word(&mut code);
+        let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+            ExecutionConfig::for_config::<C>().with_version(version),
+            SpecId::OSAKA,
+            BlockEnvExt::default(),
+            TxRegistry::new(),
+            database,
+            Precompiles::base(SpecId::OSAKA),
+        );
+        let mut message = MessageExt {
+            gas_limit: 1_000_000,
+            reservoir,
+            code: legacy_bytecode(code),
+            ..Default::default()
+        };
+        Host::execute_message(&mut evm, &mut message).unwrap()
+    }
+
+    /// Amsterdam without EIP-2780, so that a value call charges its new account's state gas, under
+    /// EIP-8037's give-back rule or the reservoir-only one.
+    fn state_gas_version(reservoir_refills: bool) -> crate::Version {
+        let mut version = crate::Version::new(SpecId::AMSTERDAM);
+        version.features.remove(EvmFeatures::EIP2780);
+        version.features.set(EvmFeatures::EIP8037_RESERVOIR_REFILLS, reservoir_refills);
+        version
+    }
+
+    #[test]
+    fn host_execute_call_gives_state_gas_back_by_the_versions_rule() {
+        let empty = Address::repeat_byte(0xe0);
+        let mut unfunded = Vec::new();
+        for reservoir_refills in [false, true] {
+            let version = state_gas_version(reservoir_refills);
+            // A value transfer to a new account that the frame funds, and one it cannot fund,
+            // which gives the account's state gas back.
+            for value in [1, 2_000_000] {
+                // The reservoir pays part of the account's state gas, and execution gas the rest.
+                let expected = run_call_under::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>(
+                    op::CALL,
+                    version,
+                    50_000,
+                    empty,
+                    value,
+                );
+                let result =
+                    run_call_under::<HostCallConfig>(HOST_CALL, version, 50_000, empty, value);
+                assert_eq!(result, expected, "{reservoir_refills} {value}");
+                if value != 1 {
+                    unfunded.push(result.gas);
+                }
+            }
+        }
+        // The give-back went to execution gas first under EIP-8037, to the reservoir alone under
+        // the reservoir-only rule.
+        assert!(unfunded[1].reservoir() > unfunded[0].reservoir(), "{unfunded:?}");
+        assert!(unfunded[1].remaining() < unfunded[0].remaining(), "{unfunded:?}");
     }
 }
