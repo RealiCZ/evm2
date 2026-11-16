@@ -6,7 +6,6 @@ use crate::tracing::{
     config::geth_step_limit,
     limits::TraceBudget,
     step_refund_counter, storage_change,
-    types::is_call_like,
 };
 use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
 use alloy_primitives::{Address, B256, Bytes, U256, hex, map::AddressMap};
@@ -66,7 +65,7 @@ pub struct RawStructLogInspector {
     /// The fields of the running step that follow its error: the stack, the return data and the
     /// memory.
     tail: Tail,
-    /// Visible call steps waiting for their step_end hook, innermost last.
+    /// Visible steps that started a message, waiting for their step_end hook, innermost last.
     open_steps: Vec<OpenStep>,
     /// The fields of written struct logs that were only known later.
     patches: Patches,
@@ -286,7 +285,6 @@ impl RawStructLogInspector {
             op,
             gas: gas.remaining(),
             gas_before: gas.remaining_excluding_state_spill(),
-            message_charge: None,
             depth: u64::from(depth) + 1,
             refund,
             state_gas_spent: gas.state_gas_spent(),
@@ -361,8 +359,6 @@ impl RawStructLogInspector {
                 // A step that halts exceptionally costs 0, like a typed struct log.
                 let (cost, state_cost) = if result.is_err_and(InstrStop::is_halt) {
                     (0, None)
-                } else if let Some(charge) = step.message_charge {
-                    (charge.cost, charge.state_cost)
                 } else {
                     let gas = interp.gas();
                     let charged =
@@ -435,21 +431,19 @@ impl RawStructLogInspector {
                 cost: step.gas_before.saturating_sub(after),
                 state_cost: step.state_gas_cost(gas.state_gas_spent()),
             };
-            if is_call_like(step.op) {
-                let step = *step;
-                if let Some(fields) = self.write_log(&step, charge.cost, None, None) {
-                    self.open_steps.push(OpenStep { step, charge, fields });
-                    self.step = StepState::None;
-                    self.frames.push(Some(message.depth));
-                    return;
-                }
-                self.step = StepState::Skipped;
-            } else {
-                step.message_charge.get_or_insert(charge);
+            // The child follows the step that started it, whatever its opcode, as in the typed
+            // struct logs: a type family's instruction may run a message too.
+            let step = *step;
+            if let Some(fields) = self.write_log(&step, charge.cost, None, None) {
+                self.open_steps.push(OpenStep { step, charge, fields });
+                self.step = StepState::None;
+                self.frames.push(Some(message.depth));
+                return;
             }
+            self.step = StepState::Skipped;
         }
-        // A parentless message above depth zero, a native precompile subcall, or a child of
-        // an ordinary opcode has no corresponding call step in the typed trace.
+        // A parentless message above depth zero or a native precompile subcall has no
+        // corresponding step in the typed trace.
         self.frames.push(None);
     }
 
@@ -712,8 +706,6 @@ struct RecordingStep {
     gas: u64,
     /// The remaining gas plus spilled state gas.
     gas_before: u64,
-    /// What this step had charged when it started its first message.
-    message_charge: Option<MessageCharge>,
     depth: u64,
     refund: u64,
     state_gas_spent: i64,
