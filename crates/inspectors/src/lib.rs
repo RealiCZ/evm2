@@ -13,6 +13,7 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![deny(unused_must_use, rust_2018_idioms)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(feature = "js-tracer", feature(drop_guard))]
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
